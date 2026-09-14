@@ -15,6 +15,17 @@ and hyperparameters come from CLI flags. Outputs:
 
 `aggregate` concatenates per-fold scores.csv files from a fold-parallel
 SLURM array run and prints the aggregate metric table.
+
+Feature roles and targets are specified by EXPLICIT column lists, not by
+prefix conventions or counts (see AGREEMENTS.md "channel / role / target"
+nomenclature). The caller assembles the lists outside (e.g. in the sbatch
+script) and passes them comma-separated:
+
+    --target-cols    ThresholdCluster_pca3_8
+    --observed-cols  b_Left_Frontal_Pole,b_Right_Frontal_Pole,...
+
+Targets and observed_dynamic both live in the brain channel but must be
+disjoint. The code keys on neither `b_` nor any other prefix.
 """
 
 from __future__ import annotations
@@ -96,6 +107,25 @@ def _parse_predictors(spec: str) -> list[str]:
                 seen.add(name)
     if not out:
         raise ValueError("--predictors resolved to an empty list.")
+    return out
+
+
+def _parse_col_list(spec: str | None) -> list[str]:
+    """Resolve a comma-separated column list into a deduped, ordered list.
+
+    Empty / None spec -> empty list. Whitespace around names is stripped.
+    Order is preserved (first occurrence wins) so the caller controls
+    column ordering explicitly.
+    """
+    if not spec:
+        return []
+    raw = [s.strip() for s in spec.split(",") if s.strip()]
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in raw:
+        if name not in seen:
+            out.append(name)
+            seen.add(name)
     return out
 
 
@@ -214,14 +244,36 @@ def _log_hardware() -> None:
     log.info("HARDWARE " + " ".join(parts))
 
 
-def _build_roles(brain_path, stimulus_path, static_path, known_dynamic_cap):
+def _build_roles(
+    brain_path,
+    stimulus_path,
+    static_path,
+    known_dynamic_cap,
+    observed_cols,
+    target_cols,
+):
+    """Resolve the typed feature roles + targets from EXPLICIT column lists.
+
+    Roles are no longer inferred from prefixes. `observed_cols` and
+    `target_cols` are exact names the caller supplies (assembled outside,
+    e.g. in the sbatch). They must live in the brain table and be disjoint
+    (a column cannot be both a past-only feature and a future-shifted
+    target — see AGREEMENTS.md and FeatureRoles.validate).
+
+    `known_dynamic` (stimulus) is still pattern-based (`mov_*`) because the
+    stimulus channel is a wide, regularly-named feature block; channel
+    projection depends on those names. `static` stays the small fixed
+    (age, sex) selection from the static table.
+    """
     brain_cols = pq.ParquetFile(brain_path).schema.names
     stim_cols = pq.ParquetFile(stimulus_path).schema.names if stimulus_path else []
     stat_cols = (
         pd.read_csv(static_path, nrows=0).columns.tolist() if static_path else []
     )
+
     static = [c for c in stat_cols if c in ("age", "sex")]
     static_categorical = [c for c in static if c == "sex"]
+
     known_dynamic_all = [c for c in stim_cols if c.startswith("mov_")]
     if known_dynamic_cap > 0 and len(known_dynamic_all) > known_dynamic_cap:
         known_dynamic = known_dynamic_all[:known_dynamic_cap]
@@ -232,14 +284,45 @@ def _build_roles(brain_path, stimulus_path, static_path, known_dynamic_cap):
         )
     else:
         known_dynamic = known_dynamic_all
-    observed_dynamic: list[str] = []
-    target_cols = [c for c in brain_cols if c.startswith("b_")]
+
+    # ── Explicit observed_dynamic + targets, validated against the brain
+    #    table. No prefix logic; the caller owns the lists. ──────────────
+    if not target_cols:
+        raise ValueError(
+            "--target-cols is required and must be a non-empty comma-separated "
+            "list of column names present in the brain table."
+        )
+
+    brain_set = set(brain_cols)
+    missing_obs = [c for c in observed_cols if c not in brain_set]
+    if missing_obs:
+        raise ValueError(
+            f"--observed-cols not found in brain table: {missing_obs[:10]}"
+            f"{'...' if len(missing_obs) > 10 else ''}"
+        )
+    missing_tgt = [c for c in target_cols if c not in brain_set]
+    if missing_tgt:
+        raise ValueError(
+            f"--target-cols not found in brain table: {missing_tgt[:10]}"
+            f"{'...' if len(missing_tgt) > 10 else ''}"
+        )
+    overlap = sorted(set(observed_cols) & set(target_cols))
+    if overlap:
+        raise ValueError(
+            f"--observed-cols and --target-cols must be disjoint; "
+            f"overlapping columns: {overlap[:10]}"
+            f"{'...' if len(overlap) > 10 else ''}"
+        )
+
+    observed_dynamic = list(observed_cols)
+    targets = list(target_cols)
+
     log.info(
         f"schemas: brain={len(brain_cols)} stim={len(stim_cols)} stat={len(stat_cols)} "
         f"| static={len(static)} known={len(known_dynamic)}/{len(known_dynamic_all)} "
-        f"observed={len(observed_dynamic)} targets(all b_*)={len(target_cols)}"
+        f"observed={len(observed_dynamic)} targets={len(targets)}"
     )
-    return static, static_categorical, known_dynamic, observed_dynamic, target_cols
+    return static, static_categorical, known_dynamic, observed_dynamic, targets
 
 
 class _SingleFoldCV:
@@ -292,6 +375,10 @@ def run_from_args(args) -> int:
         log.error("--tft-channel-proj-dim must be >= 1.")
         return 2
 
+    # Resolve explicit column lists.
+    observed_cols = _parse_col_list(args.observed_cols)
+    target_cols_arg = _parse_col_list(args.target_cols)
+
     # Resolve predictor list and decide GPU need.
     predictor_names = _parse_predictors(args.predictors)
     needs_gpu = any(p in GPU_PREDICTORS for p in predictor_names)
@@ -312,10 +399,12 @@ def run_from_args(args) -> int:
     log.info(
         "EXPERIMENT_CONFIG "
         f"predictors={','.join(predictor_names)} "
+        f"task_type={args.task_type} "
         f"window_min={args.window_min} "
         f"horizon_min={args.horizon_min} "
         f"stride={args.stride} "
-        f"n_targets={args.n_targets} "
+        f"n_targets={len(target_cols_arg)} "
+        f"n_observed={len(observed_cols)} "
         f"known_dynamic_cap={args.known_dynamic_cap} "
         f"k_default={args.k_default} "
         f"loso_threshold={args.loso_threshold} "
@@ -357,10 +446,16 @@ def run_from_args(args) -> int:
     _log_hardware()
     _snapshot("start")
 
-    static, static_categorical, known_dynamic, observed_dynamic, targets_all = (
-        _build_roles(args.brain, args.stimulus, args.static, args.known_dynamic_cap)
+    static, static_categorical, known_dynamic, observed_dynamic, target_subset = (
+        _build_roles(
+            args.brain,
+            args.stimulus,
+            args.static,
+            args.known_dynamic_cap,
+            observed_cols,
+            target_cols_arg,
+        )
     )
-    target_subset = targets_all[: args.n_targets]
     log.info(f"Predicting {len(target_subset)} target(s): {target_subset[:10]}"
              + (f" ... ({len(target_subset)-10} more)" if len(target_subset) > 10 else ""))
 
@@ -369,7 +464,7 @@ def run_from_args(args) -> int:
         stimulus_path=args.stimulus,
         static_path=args.static,
         target_cols=target_subset,
-        task_type="regression",
+        task_type=args.task_type,
         static=static,
         static_categorical=static_categorical,
         known_dynamic=known_dynamic,
@@ -434,9 +529,9 @@ def run_from_args(args) -> int:
 
     try:
         agg = aggregate_scores(
-            results, metric="r2_mean", by=["predictor", "horizon_min"]
+            results, metric=args.metric, by=["predictor", "horizon_min"]
         )
-        log.info("Aggregate r2_mean (this fold only):\n" + agg.to_string(index=False))
+        log.info(f"Aggregate {args.metric} (this fold only):\n" + agg.to_string(index=False))
     except Exception as e:
         log.warning(f"aggregate_scores skipped: {e}")
 
@@ -444,7 +539,7 @@ def run_from_args(args) -> int:
 
     # ── full outputs: plots, only when explicitly requested ──────────────
     if args.full_outputs:
-        metric = "r2_mean"
+        metric = args.metric
         try:
             plot_horizon_curves(
                 results, metric=metric,
@@ -513,6 +608,34 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
         "Example: --predictors persistence,ar,tft or --predictors bench",
     )
 
+    # Task type + metric
+    p.add_argument(
+        "--task-type", default="regression",
+        choices=["regression", "classification"],
+        help="Prediction task. 'regression' (DFC/ROI values) or "
+        "'classification' (discrete brain state). Default regression.",
+    )
+    p.add_argument(
+        "--metric", default=None,
+        help="Metric to aggregate/plot. Default: r2_mean for regression, "
+        "f1_macro for classification.",
+    )
+
+    # Roles + targets — EXPLICIT comma-separated column lists (no prefixes).
+    p.add_argument(
+        "--target-cols", required=True,
+        help="Comma-separated EXACT target column names (in the brain table). "
+        "Future-shifted by make_targets. One name for classification "
+        "(e.g. ThresholdCluster_pca3_8); many for multi-output regression "
+        "(e.g. UDFC_1,UDFC_2,...). Assemble the list outside (sbatch).",
+    )
+    p.add_argument(
+        "--observed-cols", default="",
+        help="Comma-separated EXACT observed_dynamic column names (brain "
+        "history, past-only). Must be disjoint from --target-cols. Default "
+        "empty (brain-only autoregression on the targets' own past).",
+    )
+
     # Experiment knobs
     p.add_argument(
         "--window-min", type=float, default=1.0,
@@ -527,7 +650,6 @@ def _add_run_args(p: argparse.ArgumentParser) -> None:
         help="Temporal stride for TFT (SequenceAdapter). 1=full data (default), "
         "2=~50%% data, 3=drops ~67%%. window/horizon keep wall-clock meaning.",
     )
-    p.add_argument("--n-targets", type=int, default=1)
     p.add_argument(
         "--known-dynamic-cap", type=int, default=100,
         help="Limit on number of mov_* columns (0 = no cap). Default 100.",
@@ -615,6 +737,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "run":
+        # Default metric by task type.
+        if args.metric is None:
+            args.metric = (
+                "f1_macro" if args.task_type == "classification" else "r2_mean"
+            )
         return run_from_args(args)
     if args.cmd == "aggregate":
         aggregate_from_dir(args.output_dir, metric=args.metric, pattern=args.pattern)
