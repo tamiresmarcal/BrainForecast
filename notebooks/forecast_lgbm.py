@@ -18,8 +18,13 @@ Conventions
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import pickle
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -33,6 +38,50 @@ _EMB = re.compile(r"^mov_(.+)_(\d{4})$")
 
 PERSISTENCE = "persistence"
 BRAIN_FAMILIES = ("lat", "hist", "dyn")
+
+
+# =============================================================================== running
+def available_cpus():
+    """CPUs this process may use: the SLURM allocation, else the CPU affinity mask."""
+    if os.environ.get("SLURM_CPUS_PER_TASK"):
+        return int(os.environ["SLURM_CPUS_PER_TASK"])
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # macOS
+        return os.cpu_count() or 1
+
+
+def warn_if_not_in_slurm_job(sbatch_file):
+    if "SLURM_JOB_ID" not in os.environ:
+        print(f"WARNING: not inside a SLURM job. On a login node the per-user process limit kills the "
+              f"parallel workers; submit `sbatch {sbatch_file}` instead.", flush=True)
+
+
+def config_hash(namespace, exclude=()):
+    """Short hash of the UPPER_CASE settings of a notebook / script (paths included)."""
+    cfg = {k: v for k, v in namespace.items()
+           if k.isupper() and not k.startswith("_") and k not in exclude
+           and isinstance(v, (int, float, str, bool, list, tuple, dict, Path, type(None)))}
+    blob = json.dumps(cfg, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:10], cfg
+
+
+def run_cached(path, fn, *args, **kwargs):
+    """fn(*args, **kwargs), stored at `path`; read back instead of recomputed if present.
+
+    Lets a job that hit its time limit resume: resubmit and the finished tasks are skipped.
+    """
+    path = Path(path)
+    if path.exists():
+        with open(path, "rb") as fh:
+            return pickle.load(fh)
+    out = fn(*args, **kwargs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    with open(tmp, "wb") as fh:
+        pickle.dump(out, fh)
+    os.replace(tmp, path)
+    return out
 
 
 # =============================================================================== stimulus

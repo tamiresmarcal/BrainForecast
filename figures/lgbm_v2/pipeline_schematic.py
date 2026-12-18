@@ -9,8 +9,8 @@ Describes notebooks/6-Forecast-LightGMB-v2.ipynb as implemented:
   * per-subject forward split at 68/70/72 % of each subject's samples
   * LightGBM with early stopping on the last 20 % of training rows
 
-Run:  python figures/lgbm_forecast_pipeline.py
-Writes lgbm_forecast_pipeline.{pdf,svg,png} next to this script.
+Run:  python figures/lgbm_v2/pipeline_schematic.py
+Writes pipeline_schematic.{pdf,svg,png} next to this script.
 """
 from pathlib import Path
 
@@ -37,7 +37,7 @@ C_GREY = "#9a9a9a"
 C_LIGHT = "#e9e9e9"
 INK = "#222222"
 
-OUT = Path(__file__).resolve().parent / "lgbm_forecast_pipeline"
+OUT = Path(__file__).resolve().parent / "pipeline_schematic"
 
 
 def panel_label(x, y, letter, title):
