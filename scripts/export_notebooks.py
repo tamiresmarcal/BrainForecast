@@ -18,6 +18,7 @@ NOTEBOOKS = {
     "v4": "6-Forecast-LightGMB-v4.ipynb",
     "v5": "6-Forecast-LightGMB-v5.ipynb",
     "v6": "6-Forecast-LightGMB-v6.ipynb",
+    "v7": "6-Forecast-LightGMB-v7.ipynb",
 }
 
 

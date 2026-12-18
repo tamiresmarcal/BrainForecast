@@ -876,3 +876,231 @@ def plot_delta(ax, delta, h_to_min, color, label):
     ax.set_ylabel("Δ macro-F1 (95 % CI)")
     ax.grid(True, ls="--", alpha=0.4)
     ax.spines[["top", "right"]].set_visible(False)
+
+
+# ================================================================ occupancy target (v7)
+CLIMATOLOGY = "climatology"          # forecast = mean occupancy of the training anchors
+COPY_OCC = "copy_occupancy"          # forecast = occupancy over the last target_window rows
+COPY_OCC_LONG = "copy_occupancy_long"  # forecast = occupancy over the last long_window rows
+
+
+def add_occupancy_target(design, frame, state_col, long_window=600, time_col="stim_time"):
+    """Adds to `design` (built by build_design with target_window = W):
+    Yocc [n_anchor, n_h, K]  share of each state over [t + h, t + h + W - 1]
+    occ_now [n_anchor, K]    share over [t - W + 1, t]       (copy baseline)
+    occ_long [n_anchor, K]   share over the last long_window rows (the viewer's recent trait)
+    Must use the same frame, sorted the same way, and the same anchor stride as build_design."""
+    W = design.target_window
+    frame = frame.sort_values(["uid", time_col]).reset_index(drop=True)
+    starts, ends = group_bounds(frame["uid"].to_numpy())
+    pos = np.concatenate([np.arange(e - s) for s, e in zip(starts, ends)])
+    state = np.searchsorted(design.state_values, frame[state_col].to_numpy())
+    K = design.n_states
+    onehot = np.zeros((len(state), K))
+    onehot[np.arange(len(state)), state] = 1.0
+    occ, _ = rolling_mean_std(onehot, starts, ends, W)
+    occ_l, _ = rolling_mean_std(onehot, starts, ends, long_window)
+    stride = int(np.diff(design.meta["pos"].to_numpy()[:2])[0]) if len(design.meta) > 1 else 1
+    a = np.flatnonzero((pos % stride) == 0)
+    assert len(a) == len(design.meta), "frame does not match the design"
+    Yocc = np.stack([np.column_stack([shift_rows(occ[:, k], starts, ends, -(h + W - 1))[a]
+                                      for k in range(K)]) for h in design.horizons], axis=1)
+    design.Yocc = Yocc.astype(np.float32)
+    design.occ_now = occ[a].astype(np.float32)
+    design.occ_long = occ_l[a].astype(np.float32)
+    return design
+
+
+def occupancy_variants(design, counterfactuals=True, brain_families=BRAIN_FAMILIES):
+    brain = list(brain_families)
+    stim = design.stim_block_names("real")
+    v = {"Climatology": CLIMATOLOGY,
+         "Copy of recent occupancy": COPY_OCC,
+         "Copy of long-run occupancy": COPY_OCC_LONG,
+         "Brain dynamics only": brain + ["cov"],
+         "Stimulus only": stim + ["cov"],
+         "Brain dynamics + stimulus": brain + stim + ["cov"]}
+    if set(design.stim_times) == {"t", "h"}:
+        v["Brain dynamics + stimulus at t only"] = brain + [b for b in stim if "_t:" in b] + ["cov"]
+        v["Brain dynamics + stimulus at t+h only"] = brain + [b for b in stim if "_h:" in b] + ["cov"]
+    if counterfactuals:
+        v["Brain dynamics + film and elapsed time"] = brain + ["filmtime", "cov"]
+        v["Brain dynamics + time-shifted stimulus"] = brain + design.stim_block_names("shift") + ["cov"]
+        v["Brain dynamics + stimulus of another film"] = brain + design.stim_block_names("other") + ["cov"]
+    return v
+
+
+def _fit_predict_occ(Xfit, Yfit, Xval, Yval, Xte, params, es_rounds, categorical=None):
+    """One LightGBM per state, cross-entropy objective on shares in [0, 1]; forecasts are
+    renormalised to sum to 1."""
+    import warnings
+    from lightgbm import LGBMRegressor, early_stopping
+
+    warnings.filterwarnings("ignore", message=".*eval_set.*deprecated.*")
+    warnings.filterwarnings("ignore", message="X does not have valid feature names")
+    cat = {"categorical_feature": list(categorical)} if categorical else {}
+    P = np.zeros((len(Xte), Yfit.shape[1]))
+    for k in range(Yfit.shape[1]):
+        if Yfit[:, k].max() == Yfit[:, k].min():
+            P[:, k] = Yfit[0, k]
+            continue
+        m = LGBMRegressor(objective="cross_entropy", **params)
+        if len(Xval) >= 5:
+            m.fit(Xfit, Yfit[:, k], eval_set=[(Xval, Yval[:, k])],
+                  callbacks=[early_stopping(stopping_rounds=es_rounds, verbose=False)], **cat)
+        else:
+            m.fit(np.vstack([Xfit, Xval]), np.r_[Yfit[:, k], Yval[:, k]], **cat)
+        P[:, k] = m.predict(Xte)
+    P = np.clip(P, 1e-6, None)
+    return P / P.sum(axis=1, keepdims=True)
+
+
+def occ_errors_by_subject(subj, Y, P):
+    """-> (subject codes, {'sse': [S, K] squared error per state, 'tv': [S] summed total
+    variation distance, 'n': [S]})."""
+    codes, inv = np.unique(subj, return_inverse=True)
+    S, K = len(codes), Y.shape[1]
+    sse = np.zeros((S, K))
+    np.add.at(sse, inv, (P - Y) ** 2)
+    tv = np.zeros(S)
+    np.add.at(tv, inv, 0.5 * np.abs(P - Y).sum(axis=1))
+    n = np.bincount(inv, minlength=S).astype(float)
+    return codes, {"sse": sse, "tv": tv, "n": n}
+
+
+def run_task_occ(design, variants, scheme, rep, frac, seed, fold, h_idx, *, n_folds, embargo,
+                 val_frac, h_common_idx, params, es_rounds=20, min_train=50, min_test=5,
+                 categorical_state=False):
+    """Occupancy version of run_task. Every variant's errors are stored per test subject,
+    together with those of the climatology (training mean), for the skill score."""
+    h = design.horizons[h_idx]
+    Yh = design.Yocc[:, h_idx]
+    valid = design.valid(h_idx) & np.isfinite(Yh).all(axis=1) & np.isfinite(design.occ_long).all(axis=1)
+    fit, val, te = split_masks(design, scheme, frac, seed, fold, n_folds, h, embargo, val_frac)
+    fit, val, te = fit & valid, val & valid, te & valid
+    m = design.meta
+    out = {"scheme": scheme, "rep": rep, "fold": fold, "h_idx": h_idx, "h": h,
+           "n_train": int((fit | val).sum()), "n_test": int(te.sum()),
+           "n_test_subjects": int(m.loc[te, "uid"].nunique()),
+           "n_test_movies": int(m.loc[te, "movie"].nunique()), "err": {}, "err_common": {}}
+    if out["n_train"] < min_train or out["n_test"] < min_test:
+        return out
+    common = None
+    if h_common_idx is not None and h_idx <= h_common_idx:
+        Yc = design.Yocc[:, h_common_idx]
+        common = (design.valid(h_common_idx) & np.isfinite(Yc).all(axis=1))[te]
+    i_fit, i_val, i_te = np.flatnonzero(fit), np.flatnonzero(val), np.flatnonzero(te)
+    subj = m["uid_code"].to_numpy()[i_te]
+    Y_te = Yh[i_te]
+    clim = Yh[np.r_[i_fit, i_val]].mean(axis=0)
+    for name, blocks in variants.items():
+        if blocks == CLIMATOLOGY:
+            P = np.tile(clim, (len(i_te), 1))
+        elif blocks == COPY_OCC:
+            P = design.occ_now[i_te].astype(float)
+        elif blocks == COPY_OCC_LONG:
+            P = design.occ_long[i_te].astype(float)
+        else:
+            Xf, cols = assemble(design, blocks, i_fit, h_idx)
+            Xv, _ = assemble(design, blocks, i_val, h_idx)
+            Xt, _ = assemble(design, blocks, i_te, h_idx)
+            cat = [j for j, c in enumerate(cols) if c.startswith("state_lag")] if categorical_state else None
+            P = _fit_predict_occ(Xf, Yh[i_fit], Xv, Yh[i_val], Xt, params, es_rounds, categorical=cat)
+        out["err"][name] = occ_errors_by_subject(subj, Y_te, P)
+        if common is not None and common.any():
+            out["err_common"][name] = occ_errors_by_subject(subj[common], Y_te[common], P[common])
+    return out
+
+
+def collect_occ(results, which="err"):
+    """Pool folds: {(scheme, rep, h, variant): (subject codes, {sse, tv, n})}."""
+    pooled = {}
+    for r in results:
+        for v, (codes, e) in r[which].items():
+            key = (r["scheme"], r["rep"], r["h"], v)
+            if key in pooled:
+                c0, e0 = pooled[key]
+                pooled[key] = (np.r_[c0, codes], {k: np.concatenate([e0[k], e[k]]) for k in e})
+            else:
+                pooled[key] = (codes, e)
+    return pooled
+
+
+def _skill(e, e_ref):
+    """Brier skill score vs the reference (1 = perfect, 0 = as good as the reference)."""
+    return 1.0 - e["sse"].sum() / e_ref["sse"].sum()
+
+
+def occ_metrics_table(pooled, reference="Climatology"):
+    rows = []
+    for (scheme, rep, h, v), (codes, e) in pooled.items():
+        ref = pooled.get((scheme, rep, h, reference))
+        n = e["n"].sum()
+        row = {"scheme": scheme, "rep": rep, "h": h, "variant": v,
+               "brier": e["sse"].sum() / n, "tv": e["tv"].sum() / n, "n_test": int(n),
+               "n_subjects": len(codes)}
+        if ref is not None:
+            idx = pd.Index(ref[0]).get_indexer(codes)
+            r = {k: x[idx] for k, x in ref[1].items()}
+            row["skill"] = _skill(e, r)
+            sse_k, ref_k = e["sse"].sum(0), r["sse"].sum(0)
+            for k in range(len(sse_k)):
+                row[f"skill_s{k}"] = 1 - sse_k[k] / ref_k[k] if ref_k[k] > 0 else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def occ_summarize(metrics):
+    cols = [c for c in metrics.columns if c.startswith("skill_s") and c[7:].isdigit()]
+    agg = dict(skill=("skill", "mean"), skill_sd=("skill", "std"), brier=("brier", "mean"),
+               tv=("tv", "mean"), n_test=("n_test", "mean"))
+    agg.update({c: (c, "mean") for c in cols})
+    return metrics.groupby(["scheme", "h", "variant"]).agg(**agg).reset_index()
+
+
+def occ_bootstrap_delta(pooled, scheme, a, b, reference="Climatology", n_boot=1000, seed=0):
+    """skill(a) - skill(b) per horizon, test subjects resampled (same draw for a, b and the
+    reference). -> h, delta, lo, hi (95 %), p_one_sided."""
+    rng = np.random.default_rng(seed)
+    by_h = {}
+    for (s, rep, h, v) in pooled:
+        if s != scheme or v != a or (s, rep, h, b) not in pooled or (s, rep, h, reference) not in pooled:
+            continue
+        ca, ea = pooled[(s, rep, h, a)]
+        cb, eb = pooled[(s, rep, h, b)]
+        cr, er = pooled[(s, rep, h, reference)]
+        common = np.intersect1d(np.intersect1d(ca, cb), cr)
+        get = lambda c, e: e["sse"][pd.Index(c).get_indexer(common)].sum(1)
+        by_h.setdefault(h, []).append((get(ca, ea), get(cb, eb), get(cr, er)))
+    rows = []
+    for h, trip in sorted(by_h.items()):
+        obs = np.mean([(B.sum() - A.sum()) / R.sum() for A, B, R in trip])
+        draws = np.empty(n_boot)
+        for i in range(n_boot):
+            d = []
+            for A, B, R in trip:
+                w = rng.multinomial(len(A), np.full(len(A), 1 / len(A)))
+                d.append((w @ B - w @ A) / (w @ R))
+            draws[i] = np.mean(d)
+        rows.append({"h": h, "delta": obs, "lo": np.percentile(draws, 2.5),
+                     "hi": np.percentile(draws, 97.5), "p_one_sided": float(np.mean(draws <= 0))})
+    return pd.DataFrame(rows)
+
+
+def occ_per_film_table(pooled, design, reference="Climatology"):
+    film_of = design.meta.drop_duplicates("uid_code").set_index("uid_code")["movie"]
+    rows = []
+    for (scheme, rep, h, v), (codes, e) in pooled.items():
+        ref = pooled.get((scheme, rep, h, reference))
+        if ref is None:
+            continue
+        r = ref[1]["sse"][pd.Index(ref[0]).get_indexer(codes)].sum(1)
+        a = e["sse"].sum(1)
+        films = film_of.loc[codes].to_numpy()
+        for f in np.unique(films):
+            sel = films == f
+            rows.append({"scheme": scheme, "rep": rep, "h": h, "variant": v, "movie": f,
+                         "skill": 1 - a[sel].sum() / r[sel].sum(), "n_test": int(e["n"][sel].sum())})
+    d = pd.DataFrame(rows)
+    return d.groupby(["scheme", "h", "variant", "movie"]).agg(skill=("skill", "mean"),
+                                                              n_test=("n_test", "mean")).reset_index()
