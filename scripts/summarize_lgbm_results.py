@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Text summary of the LightGBM forecast runs (v3, v4, v5) for diagnosis.
+"""Text summary of the LightGBM forecast runs (v3-v6) for diagnosis.
 
 Reads outputs/forecast_lgbm_<version>/ and writes figures/lgbm_<version>/results_summary.md
 (small, tracked by git), and prints it.
@@ -24,12 +24,15 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "notebooks"))
 
 MAIN = ["Brain dynamics + stimulus", "Brain dynamics only", "Stimulus only",
-        "Copy of current brain state", "Autoregressive (state history)",
+        "Copy of current brain state", "Copy of dominant recent state", "Autoregressive (state history)",
+        "Brain dynamics + stimulus at t only", "Brain dynamics + stimulus at t+h only",
         "Brain dynamics + film and elapsed time", "Brain dynamics + time-shifted stimulus",
         "Brain dynamics + stimulus of another film"]
 SHORT = {"Brain dynamics + stimulus": "BD+stim", "Brain dynamics only": "BD",
          "Stimulus only": "stim", "Copy of current brain state": "copy s(t)",
-         "Autoregressive (state history)": "AR",
+         "Autoregressive (state history)": "AR", "Copy of dominant recent state": "copy mode",
+         "Brain dynamics + stimulus at t only": "BD+stim(t)",
+         "Brain dynamics + stimulus at t+h only": "BD+stim(t+h)",
          "Brain dynamics + film and elapsed time": "BD+film/time",
          "Brain dynamics + time-shifted stimulus": "BD+shifted stim",
          "Brain dynamics + stimulus of another film": "BD+other film"}
@@ -223,4 +226,4 @@ def main(versions):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:] or ["v3", "v4", "v5"])
+    main(sys.argv[1:] or ["v3", "v4", "v5", "v6"])

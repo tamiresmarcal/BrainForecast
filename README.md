@@ -103,7 +103,9 @@ compute node; do not run the fits on a login node.
 
 ```bash
 python3 scripts/export_notebooks.py    # after editing a notebook: regenerate scripts/lgbm_forecast_v*.py
-sbatch runs/sbatch_lgbm_v4.sh          # v3, v4 or v5
+sbatch runs/sbatch_lgbm_v4.sh          # v3 ... v6
+python3 scripts/summarize_lgbm_results.py   # text summary of the runs -> figures/lgbm_<v>/results_summary.md
+python3 scripts/diagnose_states.py          # state-series diagnostic (no fitting) -> figures/states_diagnostic/
 ```
 
 | Version | Brain states | sbatch |
@@ -111,6 +113,7 @@ sbatch runs/sbatch_lgbm_v4.sh          # v3, v4 or v5
 | v3 | `ThresholdCluster_pca3_8`, per-interval grid; v2 design with corrected validation | `runs/sbatch_lgbm_v3.sh` |
 | v4 | same states; Project 3 design (variants, counterfactual controls, LOFO, chance level, bootstrap) | `runs/sbatch_lgbm_v4.sh` |
 | v5 | Project 1 state space (`ThresholdCluster_umap3_8`, yeo7, per TR) | `runs/sbatch_lgbm_v5.sh` |
+| v6 | v5 data; smoothed target, categorical s(t), balanced classes, stimulus moving averages, stimulus at t vs t+h | `runs/sbatch_lgbm_v6.sh` |
 
 Figures go to `figures/lgbm_<version>/` (see `figures/README.md`), tables to
 `outputs/forecast_lgbm_<version>/`. v4 and v5 store every finished task, so a job that hits its

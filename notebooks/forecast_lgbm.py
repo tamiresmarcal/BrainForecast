@@ -36,7 +36,8 @@ SCALAR_RAW = ["mov_scene_cut", "mov_n_faces_mean", "mov_n_faces_std",
               "mov_face_coverage_mean", "mov_face_coverage_std"]
 _EMB = re.compile(r"^mov_(.+)_(\d{4})$")
 
-PERSISTENCE = "persistence"
+PERSISTENCE = "persistence"              # forecast = s(t)
+PERSISTENCE_MODE = "persistence_mode"    # forecast = dominant state over the last target_window rows
 BRAIN_FAMILIES = ("lat", "hist", "dyn")
 
 
@@ -82,6 +83,68 @@ def run_cached(path, fn, *args, **kwargs):
         pickle.dump(out, fh)
     os.replace(tmp, path)
     return out
+
+
+# =============================================================================== loading
+def load_p1_states(output_root, states_col, *, version="v0", atlas="yeo7", window_s=-1,
+                   cohort="ds002837", participants_csv=None, latent_prefixes=("umap",)):
+    """Brain-state space of Project 1 (DecomposingfMRI), one row per TR.
+
+    Reads <output_root>/modelling/version=<v>/unsupervised_model/latents/atlas=<a>/
+    window_s=<w>/cohort=<c>/task=<film>/data.parquet, restores partition keys missing from a
+    file, drops subjects flagged `excluded` in DecomposingfMRI's participants file.
+    Returns (frame [uid, sub, movie, stim_time, <states_col>, latents...], latent column names).
+    """
+    lat_dir = (Path(output_root) / "modelling" / f"version={version}" / "unsupervised_model"
+               / "latents" / f"atlas={atlas}" / f"window_s={window_s}" / f"cohort={cohort}")
+    files = sorted(lat_dir.glob("task=*/data.parquet"))
+    assert files, f"no latents under {lat_dir}"
+    parts = []
+    for f in files:
+        d = pd.read_parquet(f)
+        if "task" not in d.columns:
+            d["task"] = f.parent.name.split("=", 1)[1]
+        if "cohort" not in d.columns:
+            d["cohort"] = cohort
+        parts.append(d)
+    lat = pd.concat(parts, ignore_index=True)
+    assert states_col in lat.columns, f"{states_col} not in the latents"
+    latent_cols = [c for c in lat.columns if any(str(c).startswith(p) for p in latent_prefixes)]
+    time_col = "stimulus_start_s" if "stimulus_start_s" in lat.columns else "start_s"
+    lat["sub"] = lat["sub"].astype(str)
+    if participants_csv is not None and Path(participants_csv).exists():
+        pq = pd.read_csv(participants_csv)
+        excluded = set(pq.loc[pq["excluded"].astype(str).str.lower() == "true", "sub"].astype(str))
+        lat = lat[~lat["sub"].isin(excluded)]
+    lat["uid"] = lat["cohort"].astype(str) + "/" + lat["sub"]
+    lat["movie"] = lat["task"].astype(str)
+    lat["stim_time"] = lat[time_col].round().astype(int)
+    frame = (lat[["uid", "sub", "movie", "stim_time", states_col, *latent_cols]]
+             .sort_values(["uid", "stim_time"]).reset_index(drop=True))
+    return frame, latent_cols
+
+
+def load_stimulus_per_second(movies_root):
+    """Raw features + information metrics of every stream, one row per second of each film
+    (DecomposingMovies outputs), columns prefixed `mov_`, plus `movie` and `time_s`."""
+    movies_root = Path(movies_root)
+    raw = pd.read_parquet(movies_root / "combined_movies_features.parquet")
+    su = pd.read_parquet(movies_root / "combined_movies_surprise_uncertainty.parquet")
+    assert len(raw) == len(su), "feature and metric tables are not row-aligned"
+    stim = pd.concat([raw.drop(columns=["movie"]),
+                      su.drop(columns=[c for c in ["time_s"] if c in su.columns])], axis=1)
+    stim["movie"] = raw["movie"].str.replace("_", "", regex=False).to_numpy()
+    stim["time_s"] = stim.groupby("movie").cumcount()
+    stim = stim.rename(columns=lambda c: c if c in ("time_s", "movie") else f"mov_{c}")
+    return stim.loc[:, ~stim.columns.duplicated()]
+
+
+def add_covariates(frame, participants_tsv):
+    """age and sex_male from the BIDS participants.tsv, joined on `sub`."""
+    p = pd.read_csv(participants_tsv, sep="\t")
+    p["sub"] = p["participant_id"].astype(str).str.removeprefix("sub-")
+    p["sex_male"] = (p["sex"].astype(str).str.upper() == "M").astype(float)
+    return frame.merge(p[["sub", "age", "sex_male"]], on="sub", how="left")
 
 
 # =============================================================================== stimulus
@@ -261,6 +324,19 @@ def rolling_mean_std(X, starts, ends, w):
     return mean, std
 
 
+def modal_state(state, starts, ends, n_states, w):
+    """Dominant state over the trailing w rows (ties: lowest code); NaN until w rows exist."""
+    state = np.asarray(state, dtype=np.int64)
+    if w == 1:
+        return state.astype(np.float64)
+    onehot = np.zeros((len(state), n_states))
+    onehot[np.arange(len(state)), state] = 1.0
+    m, _ = rolling_mean_std(onehot, starts, ends, w)
+    out = np.argmax(np.nan_to_num(m, nan=-1.0), axis=1).astype(np.float64)
+    out[np.isnan(m[:, 0])] = np.nan
+    return out
+
+
 def brain_features(state, latents, latent_cols, starts, ends, n_states,
                    state_lags, occ_windows, roll_windows):
     """Causal brain-dynamics features, one row per row of the series.
@@ -347,6 +423,7 @@ class Design:
     n_states: int
     state_values: np.ndarray  # original label of each state code
     base_valid: np.ndarray    # complete history + stimulus at t
+    target_window: int = 1    # rows the target state is taken over (1 = a single row)
 
     def valid(self, h_idx):
         """Anchors usable at horizon h: complete history, stimulus, and a target."""
@@ -375,9 +452,13 @@ class Design:
 def build_design(frame, films, horizons, state_col, latent_cols, cov_cols, state_lags,
                  occ_windows, roll_windows, stim_windows_t, stim_window_h,
                  target_stim_lag=0, stim_times=("t", "h"), anchor_stride=1,
-                 time_col="stim_time"):
+                 time_col="stim_time", target_window=1):
     """frame: one row per (subject, time) with columns uid, movie, `time_col`, `state_col`,
-    latents and covariates. Rows of a subject must be consecutive samples of one grid."""
+    latents and covariates. Rows of a subject must be consecutive samples of one grid.
+
+    target_window = 1: the target is the state at t + h. target_window = W > 1: the target is
+    the dominant state over [t + h, t + h + W - 1] (a smoothed state; W rows of future), and
+    meta["state_mode"] is the dominant state over [t - W + 1, t] for the matching baseline."""
     frame = frame.sort_values(["uid", time_col]).reset_index(drop=True)
     uid = frame["uid"].to_numpy()
     starts, ends = group_bounds(uid)
@@ -394,7 +475,8 @@ def build_design(frame, films, horizons, state_col, latent_cols, cov_cols, state
 
     fam = brain_features(state, frame[list(latent_cols)].to_numpy(), latent_cols, starts, ends,
                          K, state_lags, occ_windows, roll_windows)
-    Y = np.column_stack([shift_rows(state, starts, ends, -h) for h in horizons])
+    mode = modal_state(state, starts, ends, K, target_window)
+    Y = np.column_stack([shift_rows(mode, starts, ends, -(h + target_window - 1)) for h in horizons])
     T = np.column_stack([shift_rows(tick, starts, ends, -h) for h in horizons])
 
     anchor = (pos % anchor_stride) == 0
@@ -412,11 +494,11 @@ def build_design(frame, films, horizons, state_col, latent_cols, cov_cols, state
             blocks[f"stim_{which}_t:{source}"] = (np.hstack(mats), cols)
 
     meta = pd.DataFrame({"uid": uid[a], "movie": frame["movie"].to_numpy()[a], "film": film[a],
-                         "pos": pos[a], "tick": tick[a], "state": state[a]})
+                         "pos": pos[a], "tick": tick[a], "state": state[a], "state_mode": mode[a]})
     meta["uid_code"] = pd.factorize(meta["uid"], sort=True)[0]
     meta["film_n"] = [films.n(f) for f in meta["film"]]
 
-    base_valid = np.isfinite(tick[a])
+    base_valid = np.isfinite(tick[a]) & np.isfinite(mode[a])
     for k in ("hist", "lat", "dyn", "cov"):
         if blocks[k][0].shape[1]:
             base_valid &= np.isfinite(blocks[k][0]).all(axis=1)
@@ -425,33 +507,45 @@ def build_design(frame, films, horizons, state_col, latent_cols, cov_cols, state
             base_valid &= np.isfinite(blocks[f"stim_{which}_t:real"][0]).all(axis=1)
 
     return Design(meta, blocks, list(horizons), Y[a], T[a], films, tuple(stim_times),
-                  stim_window_h, target_stim_lag, K, state_values, base_valid)
+                  stim_window_h, target_stim_lag, K, state_values, base_valid, target_window)
 
 
 # ============================================================================== variants
-def default_variants(design, counterfactuals=True, lofo=True):
-    """name -> list of blocks (or PERSISTENCE). Families for leave-one-family-out:
-    latents, state history, occupancy/transitions, raw stimulus, information metrics, covariates."""
-    brain = list(BRAIN_FAMILIES)
+def default_variants(design, counterfactuals=True, lofo=True, brain_families=BRAIN_FAMILIES,
+                     split_stim_times=False):
+    """name -> list of blocks (or PERSISTENCE / PERSISTENCE_MODE). Families for
+    leave-one-family-out: latents, state history, occupancy/transitions, raw stimulus,
+    information metrics, covariates.
+
+    split_stim_times: also fit the full model with the stimulus at t only (forecast from what
+    has been seen) and at t + h only (encoding of the stimulus at the target time)."""
+    brain = list(brain_families)
     stim = design.stim_block_names("real")
-    v = {
-        "Copy of current brain state": PERSISTENCE,
+    v = {"Copy of current brain state": PERSISTENCE}
+    if getattr(design, "target_window", 1) > 1:
+        v["Copy of dominant recent state"] = PERSISTENCE_MODE
+    v.update({
         "Autoregressive (state history)": ["hist", "cov"],
         "Brain dynamics only": brain + ["cov"],
         "Stimulus only": stim + ["cov"],
         "Brain dynamics + stimulus": brain + stim + ["cov"],
-    }
+    })
+    if split_stim_times and set(design.stim_times) == {"t", "h"}:
+        v["Brain dynamics + stimulus at t only"] = brain + [b for b in stim if "_t:" in b] + ["cov"]
+        v["Brain dynamics + stimulus at t+h only"] = brain + [b for b in stim if "_h:" in b] + ["cov"]
     if counterfactuals:
         v["Brain dynamics + film and elapsed time"] = brain + ["filmtime", "cov"]
         v["Brain dynamics + time-shifted stimulus"] = brain + design.stim_block_names("shift") + ["cov"]
         v["Brain dynamics + stimulus of another film"] = brain + design.stim_block_names("other") + ["cov"]
     if lofo:
         full = brain + stim + ["cov"]
-        fams = {"latents": ["lat"], "state history": ["hist"], "occupancy and transitions": ["dyn"],
+        fams = {"latents": ["lat"] if "lat" in brain else [], "state history": ["hist"], "occupancy and transitions": ["dyn"],
                 "raw stimulus features": [b for b in stim if b.startswith("stim_raw")],
                 "information metrics": [b for b in stim if b.startswith("stim_info")],
                 "covariates": ["cov"]}
         for name, drop in fams.items():
+            if not drop:
+                continue
             v[f"Full without {name}"] = [b for b in full if b not in drop]
     return v
 
@@ -557,18 +651,20 @@ def split_masks(design, scheme, frac, seed, fold, n_folds, h, embargo, val_frac)
 
 
 # ============================================================================== fitting
-def _fit_predict(Xfit, yfit, Xval, yval, Xte, params, es_rounds):
+def _fit_predict(Xfit, yfit, Xval, yval, Xte, params, es_rounds, categorical=None):
+    """categorical: column indices LightGBM treats as categorical (e.g. the current state)."""
     from lightgbm import LGBMClassifier, early_stopping
 
     m = LGBMClassifier(**params)
     keep = np.isin(yval, np.unique(yfit))
     if len(np.unique(yfit)) < 2:
         return np.full(len(Xte), yfit[0] if len(yfit) else -1)
+    cat = {"categorical_feature": list(categorical)} if categorical else {}
     if keep.sum() >= 5:
         m.fit(Xfit, yfit, eval_set=[(Xval[keep], yval[keep])],
-              callbacks=[early_stopping(stopping_rounds=es_rounds, verbose=False)])
+              callbacks=[early_stopping(stopping_rounds=es_rounds, verbose=False)], **cat)
     else:
-        m.fit(np.vstack([Xfit, Xval]), np.r_[yfit, yval])
+        m.fit(np.vstack([Xfit, Xval]), np.r_[yfit, yval], **cat)
     return m.predict(Xte)
 
 
@@ -581,7 +677,8 @@ def confusion_by_subject(subj, y_true, y_pred, K):
 
 
 def run_task(design, variants, scheme, rep, frac, seed, fold, h_idx, *, n_folds, embargo,
-             val_frac, h_common_idx, params, es_rounds=20, min_train=50, min_test=5):
+             val_frac, h_common_idx, params, es_rounds=20, min_train=50, min_test=5,
+             categorical_state=False):
     """Fit every variant for one (scheme, split, horizon). Returns counts, not models."""
     h = design.horizons[h_idx]
     valid = design.valid(h_idx)
@@ -604,12 +701,15 @@ def run_task(design, variants, scheme, rep, frac, seed, fold, h_idx, *, n_folds,
     for name, blocks in variants.items():
         if blocks == PERSISTENCE:
             pred = m["state"].to_numpy()[i_te]
+        elif blocks == PERSISTENCE_MODE:
+            pred = m["state_mode"].to_numpy()[i_te].astype(int)
         else:
-            Xf, _ = assemble(design, blocks, i_fit, h_idx)
+            Xf, cols = assemble(design, blocks, i_fit, h_idx)
             Xv, _ = assemble(design, blocks, i_val, h_idx)
             Xt, _ = assemble(design, blocks, i_te, h_idx)
+            cat = [j for j, c in enumerate(cols) if c.startswith("state_lag")] if categorical_state else None
             pred = _fit_predict(Xf, y[i_fit].astype(int), Xv, y[i_val].astype(int), Xt,
-                                params, es_rounds)
+                                params, es_rounds, categorical=cat)
         out["counts"][name] = confusion_by_subject(subj, y_te, pred, design.n_states)
         if common is not None and common.any():
             out["counts_common"][name] = confusion_by_subject(subj[common], y_te[common],

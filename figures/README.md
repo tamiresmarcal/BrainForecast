@@ -9,6 +9,8 @@ script in the folder (schematics) or the model's run (results).
 | `lgbm_v3/` | LightGBM v3, corrected validation | `sbatch runs/sbatch_lgbm_v3.sh` |
 | `lgbm_v4/` | LightGBM v4, Project 3 design, earlier brain states | `sbatch runs/sbatch_lgbm_v4.sh` |
 | `lgbm_v5/` | LightGBM v5, Project 3 design, Project 1 brain-state space | `sbatch runs/sbatch_lgbm_v5.sh` |
+| `lgbm_v6/` | LightGBM v6, Project 1 states, smoothed target | `sbatch runs/sbatch_lgbm_v6.sh` |
+| `states_diagnostic/` | persistence, dwell times, stimulus locking of the state series | `python3 scripts/diagnose_states.py` |
 
 Result figures of a run (png + pdf):
 
