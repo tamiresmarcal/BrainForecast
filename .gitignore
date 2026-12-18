@@ -10,3 +10,4 @@ logs/
 notebooks/.ipynb_checkpoints/
 outputs/
 runs/.ipynb_checkpoints/
+__pycache__/
